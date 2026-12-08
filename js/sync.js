@@ -1,5 +1,5 @@
 /* Login Google + sincronizacao com o backend (Google Apps Script) */
-try { (self.VERSOES_JS = self.VERSOES_JS || {}).sync = '3.19.11'; } catch (e) { /* fora do navegador */ }
+try { (self.VERSOES_JS = self.VERSOES_JS || {}).sync = '3.19.13'; } catch (e) { /* fora do navegador */ }
 (function (root) {
   const ENTIDADES = ['pessoas', 'registros', 'visitas', 'notificacoes', 'fotos', 'config', 'medicoes', 'atividades'];
   // medições só sincronizam com o servidor versão 11 ou mais nova (o antigo ignoraria e elas se perderiam da equipe);
@@ -324,6 +324,8 @@ try { (self.VERSOES_JS = self.VERSOES_JS || {}).sync = '3.19.11'; } catch (e) { 
         try { fotos = await enviarFotos(); } catch (e) { guardar(e); }
         // 3b) arquivos anexados aos comentários das obras (projetos, TRD, TRP…)
         try { await enviarAnexos(); } catch (e) { guardar(e); }
+        // 3c) 3.19.12: fotos movidas para outra obra mudam de pasta no Drive
+        try { await moverNoDrive(); } catch (e) { Sync.log('aviso', 'Mover fotos no Drive: ' + e.message); if (e.rede) guardar(e); }
         // 4) endereço das fotos no Drive (o que faltou)
         try { await enviarAlteracoes(); } catch (e) { guardar(e); }
         if (primeiroErro) throw primeiroErro;
@@ -378,7 +380,11 @@ try { (self.VERSOES_JS = self.VERSOES_JS || {}).sync = '3.19.11'; } catch (e) { 
     const controle = await DB.kvGet('falhasFotos', {});
     const salvarControle = () => DB.kvSet('falhasFotos', controle);
     const todas = await DB.all('fotos');
-    const fotos = todas.filter((f) => !f.driveId && !f.excluido);
+    // 3.19.12: foto com o nome da obra trocado no carimbo: a imagem nova substitui a do Drive (servidor 19+)
+    const subst = (await DB.kvGet('substituirFotos', {})) || {};
+    const podeSubst = (Sync.versaoServidor || 0) >= Sync.SUBST_MIN_SERVIDOR;
+    for (const id of Object.keys(subst)) { const f = todas.find((x) => x.id === id); if (!f || f.excluido) { delete subst[id]; await DB.kvSet('substituirFotos', subst); } }
+    const fotos = todas.filter((f) => (!f.driveId || (podeSubst && subst[f.id])) && !f.excluido);
     // limpa marcas de fotos que já foram enviadas ou excluídas
     const ativas = new Set(fotos.map((f) => f.id));
     let limpou = false;
@@ -411,17 +417,27 @@ try { (self.VERSOES_JS = self.VERSOES_JS || {}).sync = '3.19.11'; } catch (e) { 
         // "repetida": já houve tentativa (a resposta pode ter se perdido) — só então o servidor procura duplicata
         const repetida = !!(controle[f.id] && (controle[f.id].tentando || controle[f.id].n));
         if (!repetida) { controle[f.id] = { tentando: true }; await salvarControle(); }
+        const velho = f.driveId && subst[f.id] ? subst[f.id] : '';
         const j = await Sync.chamar('enviarFoto', { id: f.id, registroId: f.registroId, base64: b64, mime: blob.type || 'image/jpeg', pastas: destino.pastas, nome: destino.nome,
-          repetida, antiga: String(f.criadoEm || '') < DATA_PASTAS });
+          repetida, antiga: !velho && String(f.criadoEm || '') < DATA_PASTAS, substituir: velho || undefined });
         if (!j.driveId) throw new Error('Resposta inesperada do servidor ao enviar foto.');
         await DB.atualizar('fotos', f.id, (a) => {
           if (!a) return undefined;
           // o endereço no Drive entra no controle por campo (assim uma edição feita em outro aparelho não o apaga)
           if (!a._pendente) { a._campos = {}; a._base = {}; a._versaoBase = a.atualizadoEm; } // com a versão de base: o servidor confere conflitos
-          if (a._campos) { a._campos.driveId = a.atualizadoEm; if (!('driveId' in (a._base || {}))) a._base = Object.assign({}, a._base, { driveId: 'undefined' }); }
+          if (a._campos) { a._campos.driveId = a.atualizadoEm; if (!('driveId' in (a._base || {}))) a._base = Object.assign({}, a._base, { driveId: jsn(a.driveId) }); }
+          if (velho) {
+            // os outros aparelhos reconhecem o endereço antigo e trocam a imagem que têm guardada
+            const ant = (a.driveAnteriores || []).filter((x) => x !== j.driveId).concat(velho !== j.driveId ? [velho] : []).slice(-6);
+            if (a._campos) { a._campos.driveAnteriores = a.atualizadoEm; if (!('driveAnteriores' in (a._base || {}))) a._base = Object.assign({}, a._base, { driveAnteriores: jsn(a.driveAnteriores) }); }
+            a.driveAnteriores = ant;
+            a.atualizadoEm = DB.carimbo(a.atualizadoEm);
+            if (a._campos) { a._campos.driveId = a.atualizadoEm; a._campos.driveAnteriores = a.atualizadoEm; }
+          }
           a.driveId = j.driveId; a._pendente = true;
           return a;
         });
+        if (velho) { const m = (await DB.kvGet('substituirFotos', {})) || {}; if (m[f.id] === velho) { delete m[f.id]; await DB.kvSet('substituirFotos', m); } delete subst[f.id]; }
         delete controle[f.id]; await salvarControle();
         feitas++; desdeEnvio++;
       } catch (e) {
@@ -461,9 +477,38 @@ try { (self.VERSOES_JS = self.VERSOES_JS || {}).sync = '3.19.11'; } catch (e) { 
     return res;
   }
 
+  /* 3.19.12: fotos movidas para outra obra: mudam de pasta no Drive (servidor 19+; no 15–18, só o administrador).
+     A foto com carimbo trocado não precisa: é reenviada já na pasta certa. */
+  async function moverNoDrive() {
+    const ids = (await DB.kvGet('moverNoDrive', [])) || [];
+    if (!ids.length || perfilAtual() === 'consulta') return;
+    const ver = Sync.versaoServidor || 0;
+    if (!(ver >= Sync.SUBST_MIN_SERVIDOR || (perfilAtual() === 'admin' && ver >= 15))) return; // fica na fila até o servidor ser atualizado
+    const subst = (await DB.kvGet('substituirFotos', {})) || {};
+    const itens = [], feitos = new Set();
+    for (const id of ids) {
+      const f = await DB.get('fotos', id);
+      if (!f || f.excluido || !f.driveId) { feitos.add(id); continue; } // ainda não subiu: vai direto para a pasta certa
+      if (subst[id]) continue;
+      let inf = null; try { inf = await root.App.infoFotoDrive(f); } catch (e) { inf = null; }
+      if (!inf) continue;
+      itens.push({ id: f.id, driveId: f.driveId, pastas: inf.pastas, nome: inf.nome });
+    }
+    for (let i = 0; i < itens.length;) {
+      const lote = itens.slice(i, i + 20);
+      const r = await Sync.chamar('moverFotos', { itens: lote });
+      const n = Math.max(1, Math.min(lote.length, r.feitos || 0));
+      for (const x of r.erros || []) Sync.log('aviso', 'Foto ' + String(x.driveId).slice(0, 8) + ' não mudou de pasta no Drive: ' + x.erro);
+      lote.slice(0, n).forEach((it) => feitos.add(it.id));
+      i += n;
+    }
+    if (feitos.size) { const atual = (await DB.kvGet('moverNoDrive', [])) || []; await DB.kvSet('moverNoDrive', atual.filter((x) => !feitos.has(x))); }
+  }
+
   /* 3.18.7: arquivos dos comentários (atividades.arquivos[]): o arquivo fica no aparelho até ir
      para o Drive (store "arquivos", chave "anx_<id>"); o endereço (driveId) entra no comentário e chega aos outros aparelhos. Servidor 17 ou mais novo. */
   Sync.ANEXO_MIN_SERVIDOR = 17;
+  Sync.SUBST_MIN_SERVIDOR = 19; // 3.19.12: substituir a foto no Drive (carimbo com o nome da obra trocado) e mover fotos sendo fiscal
   const ESPERA_ANEXO = [60, 300, 1800, 7200];
   async function enviarAnexos() {
     if (perfilAtual() === 'consulta') return;
@@ -654,6 +699,10 @@ try { (self.VERSOES_JS = self.VERSOES_JS || {}).sync = '3.19.11'; } catch (e) { 
     // não perde o endereço da foto no Drive por causa de uma edição feita em outro aparelho
     let pend = false;
     if (e === 'fotos' && local.driveId && !out.driveId) { out.driveId = local.driveId; pend = true; }
+    // 3.19.12: imagem substituída (nome da obra trocado no carimbo) aqui, e o servidor ainda com o endereço antigo
+    if (e === 'fotos' && local.driveId && out.driveId && local.driveId !== out.driveId && (local.driveAnteriores || []).includes(out.driveId)) {
+      out.driveId = local.driveId; out.driveAnteriores = local.driveAnteriores; pend = true;
+    }
     const campos = {}, base = {};
     if (local._pendente && local._campos && !srv.excluido) {
       const tSrv = Date.parse(srv.atualizadoEm) || 0;
@@ -688,6 +737,8 @@ try { (self.VERSOES_JS = self.VERSOES_JS || {}).sync = '3.19.11'; } catch (e) { 
       if (o.registroSnapshot && typeof o.registroSnapshot === 'object' && 'n_representante_cpf' in o.registroSnapshot) { o = Object.assign({}, o, { registroSnapshot: Object.assign({}, o.registroSnapshot) }); delete o.registroSnapshot.n_representante_cpf; }
     }
     return { id: o.id, fn: (local) => {
+      // 3.19.12: a imagem foi substituída em outro aparelho (nome da obra trocado no carimbo): a guardada aqui é a antiga
+      if (e === 'fotos' && local && local.driveId && o.driveId && local.driveId !== o.driveId && (o.driveAnteriores || []).includes(local.driveId)) marca.imagemNova = true;
       if (local) {
         // mesma versao que o aparelho ja tem: nada a fazer
         if (!local._pendente && String(local.atualizadoEm) === String(o.atualizadoEm) && !!local.excluido === !!o.excluido && (e !== 'fotos' || !o.driveId || local.driveId === o.driveId)) return undefined;
@@ -713,7 +764,16 @@ try { (self.VERSOES_JS = self.VERSOES_JS || {}).sync = '3.19.11'; } catch (e) { 
     const marca = { mudou: false };
     const it = prepararRecebido(e, o, marca);
     await DB.atualizar(e, it.id, it.fn);
+    if (marca.imagemNova) await esquecerImagens([it.id]);
     return marca.mudou;
+  }
+  async function esquecerImagens(ids) {
+    const subst = (await DB.kvGet('substituirFotos', {})) || {};
+    for (const id of ids) {
+      if (subst[id]) continue; // este aparelho também trocou: a dele é que vale até reenviar
+      try { await DB.del('blobs', id); } catch (err) { /* */ }
+      if (root.App && App.esquecerImagem) App.esquecerImagem(id);
+    }
   }
   /* Uma página inteira de uma entidade numa transação só (antes: uma transação por registro — a primeira
      sincronização de um aparelho novo, com milhares de registros, levava minutos). Se a transação falhar,
@@ -726,6 +786,8 @@ try { (self.VERSOES_JS = self.VERSOES_JS || {}).sync = '3.19.11'; } catch (e) { 
     let total = 0; const falhos = [];
     if (res) {
       res.forEach((r, i) => { if (r.erro) falhos.push({ o: lista[i], erro: r.erro }); else if (marcas[i].mudou) total++; });
+      const novas = lista.filter((o, i) => marcas[i].imagemNova && !res[i].erro).map((o) => o.id);
+      if (novas.length) await esquecerImagens(novas);
       return { total, falhos };
     }
     for (const o of lista) {

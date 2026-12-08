@@ -594,6 +594,8 @@
     if (Sync.estado === 'sem_acesso' && !App._semAcesso) { App._semAcesso = true; rotear(); return; }
     if (Sync.estado === 'ok' && App._semAcesso) { App._semAcesso = false; rotear(); return; }
     if (App._login && Sync.estado === 'ok' && (Sync.usuario || Sync.usuarioLocal())) { App._login = false; rotear(); }
+    // 3.19.12: troca de carimbo que ficou para quando houvesse internet (foto que não estava neste aparelho)
+    if (Sync.estado === 'ok' && App.recarimbarPendentes) setTimeout(App.recarimbarPendentes, 800);
   });
   chip.addEventListener('click', () => {
     if (!Sync.habilitado()) { toast('Modo local: os dados ficam só neste aparelho. Veja Ajustes para ativar o compartilhamento.'); return; }
@@ -1890,6 +1892,9 @@
     limpezaEmAndamento = (async () => {
       const nec = await fotosNecessarias();
       const chaves = await DB.chaves('blobs');
+      // 3.19.12: foto com o nome da obra trocado e ainda não reenviada ao Drive: a imagem nova só existe aqui
+      const subst = (await DB.kvGet('substituirFotos', {})) || {};
+      for (const k of Object.keys(subst)) nec.fixas.add(k);
       let removidas = 0, liberado = 0, total = 0;
       const pausa = () => new Promise((ok) => setTimeout(ok, 40));
       for (let i = 0; i < chaves.length; i++) {
@@ -2011,6 +2016,8 @@
 
   /* ---------------- fotos ---------------- */
   const cacheUrls = new Map();
+  // 3.19.13: solta as fotos grandes abertas (a tela volta a usar a miniatura; a grande é lida de novo ao abrir)
+  function liberarFotosGrandes() { for (const [k, u] of cacheUrls) { cacheUrls.delete(k); setTimeout(() => URL.revokeObjectURL(u), 1000); } }
   async function urlFoto(f, grande) {
     if (!grande && f.miniatura) return f.miniatura;
     if (cacheUrls.has(f.id)) { const u = cacheUrls.get(f.id); cacheUrls.delete(f.id); cacheUrls.set(f.id, u); return u; }
@@ -2071,6 +2078,17 @@
     }
   }
   let arrastandoFoto = false;
+  /* 3.19.13: arraste "preso" (iPhone/Android: o fim do toque se perdeu ao abrir a câmera do celular ou ao trocar de tela).
+     Cada grade ordenável registra aqui como cancelar o seu arraste. */
+  let arrasteAtivo = null; // função que cancela o toque longo / arraste em andamento (só um por vez)
+  const cancelarArraste = () => { const f = arrasteAtivo; arrasteAtivo = null; if (f) { try { f(); } catch (e) { /* */ } } arrastandoFoto = false; };
+  // um toque novo começando com um arraste "aberto" = o fim do toque anterior se perdeu: solta
+  document.addEventListener('touchstart', (e) => { if (arrastandoFoto && e.touches.length === 1) cancelarArraste(); }, true);
+  App.cancelarArraste = cancelarArraste;
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') cancelarArraste(); });
+  addEventListener('pagehide', cancelarArraste);
+  addEventListener('blur', cancelarArraste);
+  addEventListener('hashchange', cancelarArraste);
   /* Arrastar para reordenar: no celular, segure a foto um instante e arraste (sem segurar, a tela rola
      normalmente); no computador, clique e arraste. Um toque/clique simples continua abrindo a foto. */
   /* opts (3.19.10): { item: seletor dos itens (padrão '.foto'), alca: seletor de onde segurar, chave: (el) => id } */
@@ -2080,7 +2098,16 @@
     grade.classList.add('ordenavel');
     let arr = null, inicio = null, espera = null, quadro = null, semClique = false;
     const itens = () => [...grade.children].filter((e) => e.matches(SEL));
+    let ultToque = 0;
+    // cancela o que estiver pendente (espera do toque longo ou arraste em andamento)
+    const cancelar = () => {
+      clearTimeout(espera); inicio = null;
+      document.removeEventListener('touchend', fimToque, true); document.removeEventListener('touchcancel', fimToque, true);
+      if (arr) terminar(true);
+    };
     function comecar(el, x, y) {
+      // a grade saiu da tela, o app foi para o fundo (câmera aberta) ou o dedo já saiu: não começa
+      if (!grade.isConnected || !el.isConnected || document.visibilityState === 'hidden') { cancelar(); return; }
       const r = el.getBoundingClientRect();
       const fantasma = el.cloneNode(true);
       fantasma.classList.add('foto-fantasma');
@@ -2089,10 +2116,12 @@
       el.classList.add('arrastando');
       document.body.classList.add('arrastando-foto');
       arr = { el, fantasma, dx: x - r.left, dy: y - r.top, x, y, ordemInicial: itens().map(chave).join() };
+      ultToque = Date.now();
       arrastandoFoto = true;
       try { if (navigator.vibrate) navigator.vibrate(15); } catch (e) { /* */ }
       const rolar = () => {
         if (!arr) return;
+        if (!grade.isConnected || document.visibilityState === 'hidden' || Date.now() - ultToque > 8000) { terminar(true); return; }
         const borda = 70, baixo = innerHeight - (innerWidth < 1024 ? 110 : 40);
         const v = arr.y < borda ? -Math.ceil((borda - arr.y) / 5) : arr.y > baixo ? Math.ceil((arr.y - baixo) / 5) : 0;
         if (v) { scrollBy(0, Math.max(-24, Math.min(24, v))); trocar(); }
@@ -2100,6 +2129,7 @@
       };
       quadro = requestAnimationFrame(rolar);
     }
+    // vigia (em "rolar"): grade trocada/removida da tela, app no fundo ou nenhum sinal do dedo por 8 s → solta, sem mudar a ordem
     function trocar() {
       // com o dedo sobre a barra de baixo (ou o topo) enquanto a tela rola, usa o ponto logo acima/abaixo dela
       const py = Math.min(Math.max(arr.y, 72), innerHeight - (innerWidth < 1024 ? 118 : 12));
@@ -2116,10 +2146,13 @@
     }
     function terminar(cancelado) {
       cancelAnimationFrame(quadro);
+      if (!arr) return;
       const { el, fantasma, ordemInicial } = arr;
       arr = null; arrastandoFoto = false;
       fantasma.remove(); el.classList.remove('arrastando'); document.body.classList.remove('arrastando-foto');
       semClique = true; setTimeout(() => { semClique = false; }, 450);
+      if (arrasteAtivo === cancelar) arrasteAtivo = null;
+      if (!grade.isConnected) { aoSoltar(null, []); return; }
       const ids = itens().map(chave);
       // sem mudança (ou cancelado): só redesenha (volta ao lugar e mostra o que chegou durante o arraste)
       aoSoltar(!cancelado && ids.join() !== ordemInicial ? chave(el) : null, ids);
@@ -2138,18 +2171,26 @@
       inicio = { x: t.clientX, y: t.clientY, el };
       clearTimeout(espera);
       espera = setTimeout(() => { if (inicio) comecar(inicio.el, inicio.x, inicio.y); }, 350);
+      // o fim do toque é ouvido na página inteira: a grade pode ser redesenhada enquanto o dedo está na tela
+      document.addEventListener('touchend', fimToque, true);
+      document.addEventListener('touchcancel', fimToque, true);
+      arrasteAtivo = cancelar;
     }, { passive: true });
     grade.addEventListener('touchmove', (e) => {
       const t = e.touches[0];
-      if (arr) { if (e.cancelable) e.preventDefault(); mover(t.clientX, t.clientY); return; }
+      if (arr) { ultToque = Date.now(); if (e.cancelable) e.preventDefault(); mover(t.clientX, t.clientY); return; }
       if (inicio && (Math.abs(t.clientX - inicio.x) > 8 || Math.abs(t.clientY - inicio.y) > 8)) { clearTimeout(espera); inicio = null; }
     }, { passive: false });
-    const fimToque = (e) => {
+    function fimToque(e) {
+      if (e.touches && e.touches.length) return; // ainda há dedo na tela
+      document.removeEventListener('touchend', fimToque, true); document.removeEventListener('touchcancel', fimToque, true);
       clearTimeout(espera); inicio = null;
+      if (arrasteAtivo === cancelar && !arr) arrasteAtivo = null;
       if (arr) { if (e.cancelable) e.preventDefault(); terminar(e.type === 'touchcancel'); }
-    };
+    }
     grade.addEventListener('touchend', fimToque);
     grade.addEventListener('touchcancel', fimToque);
+
     // mouse
     grade.addEventListener('mousedown', (e) => {
       if (e.button !== 0 || arr) return;
@@ -2841,7 +2882,12 @@
                   : 'Excluir esta foto? Ela não aparecerá mais para ninguém do grupo.';
               if (!(await excluirFotos([f.id], txt))) return;
               toast('Foto excluída'); atual = null; const kk = api.idx; lista.splice(kk, 1); await api.remover(kk);
-            } }, 'Excluir')) : null,
+            } }, 'Excluir'),
+            !irrDe && !f.projetoDe ? h('button', { class: 'btn', 'data-acao': 'mover-foto', title: 'Registrada na obra errada? Mover para a obra certa', onclick: async () => {
+              if (!(await salvar())) return;
+              if (!(await dialogoMover([f.id]))) return;
+              atual = null; const kk = api.idx; lista.splice(kk, 1); await api.remover(kk);
+            } }, '↪ Mover para outra obra') : null) : null,
           lista.length > 1 ? h('p', { class: 'dica visor-dica' }, podeEditar ? 'As alterações são salvas ao passar para outra foto. ' : '', 'Setas ← → do teclado passam as fotos; roda do mouse ou + / − ampliam; arraste para mover a foto ampliada.') : null);
       },
     });
@@ -3415,9 +3461,10 @@
         }
         const carimbar = origem === 'camera' || opt.carimbarGaleria;
         const linhas = carimbar ? [Foto.textoDataHora(dataHora), lat != null ? Foto.textoCoord(lat, lng) : 'sem coordenadas', r.apelido] : null;
-        const res = (origem === 'galeria' && !carimbar && await Foto.original(arq, exif)) || await Foto.processar(arq, { carimbo: linhas, angulo: arq.angulo, origemCamera: arq.angulo !== undefined });
+        const res = (origem === 'galeria' && !carimbar && await Foto.original(arq, exif)) || await Foto.processar(arq, { carimbo: linhas, nomeObra: r.apelido, angulo: arq.angulo, origemCamera: arq.angulo !== undefined });
         const foto = { id: DB.uuid(), registroId: r.id, visitaId: v ? v.id : null, tipo: r.tipo, dataHora, lat, lng, precisao, origem,
           carimbada: !!carimbar, largura: res.largura, altura: res.altura, miniatura: res.miniatura, descricao: '', irregular: !!opt.irregular };
+        if (carimbar) foto.carimboNome = r.apelido || ''; // 3.19.12: nome escrito no carimbo (para trocar se a foto mudar de obra)
         if (opt.medicaoId) foto.medicaoId = opt.medicaoId; // enviada para o relatório fotográfico da medição
         await DB.blobSet(foto.id, res.blob);
         await DB.salvar('fotos', foto, email());
@@ -3571,7 +3618,10 @@
     const barraSeq = h('div', { class: nc('fixo seq solta'), style: { display: 'none' } });
     const inNativa = (irr, rotulo) => {
       const i = h('input', { type: 'file', accept: 'image/*', capture: 'environment', 'aria-label': rotulo });
-      i.addEventListener('change', () => fotosNativas(Array.from(i.files || []), irr).finally(() => { i.value = ''; }));
+      // 3.19.13: antes de abrir a câmera do celular, solta o que estiver preso e libera memória (o iPhone fecha o app
+      // em segundo plano quando falta memória, e a foto se perdia)
+      i.addEventListener('click', () => { cancelarArraste(); liberarFotosGrandes(); });
+      i.addEventListener('change', () => { cancelarArraste(); fotosNativas(Array.from(i.files || []), irr).finally(() => { i.value = ''; }); });
       return i;
     };
     const fotosNativas = async (arqs, irregular) => {
@@ -3657,7 +3707,7 @@
         pintarSel();
       };
       const grade = fotos.length ? gradeFotos(fotos, { marcarRelatorio: true, marcar: sel, onclick: (f, ev) => (sel ? alternar(f, ev) : abrirFoto(f, desenharFotos, fotos)) }) : null;
-      const ordenar = podeEd && fotos.length > 1 && !sel;
+      const ordenar = podeEd && fotos.length > 1 && !sel && !seq.ativa; // 3.19.13: fotografando em sequência, não arrasta (evita arraste sem querer)
       if (ordenar) tornarOrdenavel(grade, async (fid, ids) => { if (fid) await moverFoto(fotos, ids, fid); desenharFotos(); });
       const tit = h('h2', {}, 'Fotos da visita (' + fotos.length + ')');
       const btSel = fotos.length ? h('button', { type: 'button', class: 'fotos-bt-sel', 'data-acao': 'selecionar', onclick: () => { if (selFotos) sairSel(); else { selFotos = new Set(); ultSel = -1; desenharFotos(); } } }, sel ? 'Cancelar' : 'Selecionar') : null;
@@ -3682,11 +3732,17 @@
           btJuntar.disabled = true;
           try { if (await dialogoJuntar(escolhidas().map((f) => f.id))) sairSel(); } finally { btJuntar.disabled = false; pintarSel(); }
         } }, '🔗 ', rotJuntar) : null;
+        // 3.19.12: fotos registradas na obra errada
+        const rotMover = h('span');
+        const btMover = podeEd ? h('button', { type: 'button', class: 'btn', 'data-acao': 'mover-sel', title: 'Mover as fotos marcadas para outra obra (registradas na obra errada)', onclick: async () => {
+          btMover.disabled = true;
+          try { if (await dialogoMover(escolhidas().map((f) => f.id))) sairSel(); } finally { btMover.disabled = false; pintarSel(); }
+        } }, '↪ ', rotMover) : null;
         const fora = h('span', { class: 'sub fotos-de' }, 'de ' + plural(fotos.length, 'foto', 'fotos'));
         faixa = h('div', { class: 'fotos-faixa' },
           h('label', { class: 'fotos-todas' }, chkTodas, h('span', {}, 'Selecionar todas')), fora,
           h('span', { class: 'sub fotos-shift' }, 'Shift + clique marca um intervalo'),
-          h('div', { class: 'fotos-sel-acoes' }, btJuntar, btComp, btBaixar));
+          h('div', { class: 'fotos-sel-acoes' }, btJuntar, btMover, btComp, btBaixar));
         pintarSel = () => {
           const n = sel.size;
           tit.textContent = n ? plural(n, 'selecionada', 'selecionadas') : 'Toque nas fotos para marcar';
@@ -3695,6 +3751,7 @@
           rotBaixar.textContent = 'Baixar' + (n ? ' (' + n + ')' : '');
           btBaixar.disabled = !n; if (btComp) btComp.disabled = !n;
           if (btJuntar) { rotJuntar.textContent = 'Juntar' + (n ? ' (' + n + ')' : ''); btJuntar.disabled = n < 2; }
+          if (btMover) { rotMover.textContent = 'Mover' + (n ? ' (' + n + ')' : ''); btMover.disabled = !n; }
           for (const el of grade.children) el.classList.toggle('marcada', sel.has(el.dataset.id));
         };
         pintarSel();
@@ -3814,6 +3871,12 @@
       location.replace('#/registro/' + r.id);
     } }, 'Excluir visita') : null;
     const relatorio = h('button', { class: 'btn', onclick: async () => { if (podeEd && sujo) await salvarVisita(true); dialogoRelatorio(v0, r); } }, '📄 Relatório fotográfico');
+    // 3.19.12: visita registrada na obra errada
+    const btMoverVisita = () => (podeEd ? h('button', { class: 'btn peq', 'data-acao': 'mover-visita', title: 'Registrada na obra errada? Mover a visita inteira para a obra certa', onclick: async () => {
+      if (sujo) await salvarVisita(true);
+      const res = await dialogoMoverVisita(v0);
+      if (res) { atualizarNavCam(); location.replace('#/visita/' + res.visitaId); if (res.visitaId === id) telaVisita(id); }
+    } }, '↪ Mover para outra obra') : null);
     const rodape = aberta && podeEd
       ? h('div', { class: nc('fixo') + ' fixo-visita' }, h('button', { class: 'btn', style: { flex: '0 0 auto' }, onclick: async () => { if (sujo) await salvarVisita(true); toast('Visita pausada: continua aberta e aparece no Início.'); location.hash = '#/inicio'; } }, '⏸ Pausar'),
         h('button', { class: 'btn pri', onclick: async () => { if (sujo) await salvarVisita(true); location.hash = '#/visita/' + id + '/encerrar'; } }, '✓ Encerrar visita'))
@@ -3821,14 +3884,14 @@
         h('div', { class: 'acoes' },
           h('button', { class: 'btn pri', onclick: async () => { if (podeEd && sujo) await salvarVisita(true); dialogoRelatorio(v0, r); } }, '📄 Relatório fotográfico'),
           podeEd && !aberta ? h('button', { class: 'btn peq', onclick: async () => { v.status = 'andamento'; await salvarVisita(true); atualizarNavCam(); telaVisita(id); } }, 'Reabrir visita') : null,
-          excluir));
+          btMoverVisita(), excluir));
 
     const avisoRepetida = await cartaoVisitaRepetida(v0, () => telaVisita(id)).catch(() => null);
     if (tk !== rotaSeq) return;
     rcT(tk, h('div', { class: nc('pag') + ' visita-campo' }, avisoRepetida, cab, bannerPend, captura, boxFotos, boxIrr,
       aberta || String(v.observacoes || '').trim() ? h('div', { class: 'card' }, obs) : null,
       condicoes, h('div', { style: { height: '12px' } }), dados, boxPend,
-      aberta && podeEd ? h('div', { class: 'acoes', style: { margin: '4px 2px 0' } }, relatorio, excluir) : null,
+      aberta && podeEd ? h('div', { class: 'acoes', style: { margin: '4px 2px 0' } }, relatorio, btMoverVisita(), excluir) : null,
       rodape), barraSeq);
     await desenharFotos();
     if (tk !== rotaSeq) return; // o usuário já foi para outra tela: não liga GPS nem registra limpeza
@@ -4694,6 +4757,281 @@
     if (!ok) return null;
     return dialogoJuntar([P.id].concat([...sel]));
   }
+  /* ------------------------------------------------------------------ */
+  /* 3.19.12: mover fotos para outra obra (registradas na obra errada).   */
+  /* Irregularidade vai inteira (fotos juntadas, verificações, projeto);  */
+  /* o nome da obra no carimbo pode ser trocado; no Drive, a foto muda de */
+  /* pasta (ou é substituída pela de carimbo novo).                       */
+  /* ------------------------------------------------------------------ */
+  /* lista de obras com busca (mover fotos / mover visita) */
+  function seletorObras(regs, aoEscolher) {
+    let atual = null;
+    const busca = h('input', { type: 'search', placeholder: 'Procurar a obra certa (nome ou número)', 'data-mover': 'busca', oninput: () => pintar() });
+    const lista = h('div', { class: 'mv-obras' });
+    const rotObra = (r) => h('span', {}, h('b', {}, r.apelido || '(sem nome)'), h('small', {}, (ROTULO[r.tipo] || '') + (r.numero ? ' nº ' + r.numero : '')));
+    function pintar() {
+      const q = semAcento(busca.value.trim().toLowerCase());
+      const l = regs.filter((r) => !q || semAcento([r.apelido, r.numero, r.n_nome].join(' ').toLowerCase()).includes(q));
+      rc(lista, l.length ? l.slice(0, 60).map((r) => h('button', { type: 'button', class: 'mv-op' + (atual && atual.id === r.id ? ' on' : ''), 'data-obra': r.id, onclick: () => { atual = r; pintar(); aoEscolher(r); } }, h('i'), rotObra(r)))
+        : h('div', { class: 'sub', style: { padding: '8px' } }, 'Nenhuma obra encontrada.'));
+    }
+    pintar();
+    return { busca, lista };
+  }
+  async function planoMover(ids) {
+    const todas = new Map((await DB.all('fotos')).map((f) => [f.id, f]));
+    const iniciais = ids.map((id) => todas.get(id)).filter((f) => f && !f.excluido);
+    if (!iniciais.length) return null;
+    const regId = iniciais[0].registroId;
+    const bloqueios = [], mover = new Set();
+    if (iniciais.some((f) => f.registroId !== regId)) bloqueios.push('As fotos marcadas são de obras diferentes.');
+    const sel = new Set(iniciais.map((f) => f.id));
+    const visOrigem = new Set(iniciais.map((f) => f.visitaId).filter(Boolean));
+    const filhos = (pid) => [...todas.values()].filter((o) => !o.excluido && (o.vinculadaA === pid || o.verificacaoDe === pid || o.projetoDe === pid));
+    const desc = (f) => '“' + (String(f.descricao || '').trim() || 'sem descrição').slice(0, 80) + '”';
+    for (const f of iniciais) {
+      if (f.verificacaoDe && !sel.has(f.verificacaoDe)) {
+        const irr = todas.get(f.verificacaoDe) || {};
+        bloqueios.push('Uma foto é a conferência da pendência ' + desc(irr) + ', desta obra. Abra a foto e use “Tirar da conferência” antes de mover.');
+      } else if (f.projetoDe && !sel.has(f.projetoDe)) bloqueios.push('Uma foto é o projeto da irregularidade ' + desc(todas.get(f.projetoDe) || {}) + '. Ela vai junto quando a irregularidade é movida.');
+      else if (f.medicaoId && !f.visitaId) bloqueios.push('Uma foto faz parte do relatório fotográfico de uma medição desta obra.');
+      else {
+        mover.add(f.id);
+        if (f.irregular && !f.vinculadaA) for (const o of filhos(f.id)) { mover.add(o.id); for (const o2 of filhos(o.id)) mover.add(o2.id); }
+      }
+    }
+    // irregularidade já conferida numa visita que não está sendo movida (ex.: visita seguinte da obra)
+    const visitas = new Map((await DB.byIndex('visitas', 'registroId', regId)).map((v) => [v.id, v]));
+    for (const id of mover) {
+      const f = todas.get(id);
+      if (!f.irregular || f.vinculadaA) continue;
+      const fora = (f.verificacoes || []).find((vf) => vf.visitaId && !visOrigem.has(vf.visitaId));
+      if (fora) bloqueios.push('A irregularidade ' + desc(f) + ' já foi conferida na visita nº ' + ((visitas.get(fora.visitaId) || {}).numero || '?') + ' desta obra. Desfaça essa conferência antes de mover.');
+      // foto juntada a ela que é de outra visita (juntada depois, na obra)
+      const deOutra = filhos(f.id).find((o) => o.vinculadaA === f.id && o.visitaId && !visOrigem.has(o.visitaId));
+      if (deOutra) bloqueios.push('A irregularidade ' + desc(f) + ' tem foto juntada da visita nº ' + ((visitas.get(deOutra.visitaId) || {}).numero || '?') + ' desta obra. Abra essa foto e use “Separar” antes de mover.');
+    }
+    // notificações que usam as fotos: emitida segura; rascunho perde a foto
+    const usa = (n) => (n.fotos || []).some((s) => mover.has(s.fotoId) || mover.has(s.irrId) || mover.has(s.grupoDe) || (s.projeto && mover.has(s.projeto.fotoId)));
+    const notifs = (await DB.listar('notificacoes')).filter((n) => !n.excluido && usa(n));
+    const emitidas = notifs.filter((n) => n.status === 'emitida' || n.status === 'enviada' || n.status === 'respondida');
+    if (emitidas.length) bloqueios.push('Há foto(s) numa notificação já emitida (' + emitidas.map((n) => (n.ordinal || '?') + 'ª — nº ' + (n.numero || '—')).join('; ') + '). O documento emitido não pode mudar.');
+    const lista = [...mover].map((id) => todas.get(id));
+    return { regId, mover, lista, bloqueios, visOrigem, rascunhos: notifs.filter((n) => !emitidas.includes(n)),
+      extras: lista.filter((f) => !sel.has(f.id)).length, carimbadas: lista.filter((f) => f.carimbada) };
+  }
+
+  async function dialogoMover(ids) {
+    // foto juntada a uma irregularidade, marcada sem a principal: só ela ou a irregularidade inteira?
+    ids = ids.slice();
+    for (const id of ids.slice()) {
+      const f = await DB.get('fotos', id);
+      if (!f || f.excluido || !f.vinculadaA || ids.includes(f.vinculadaA)) continue;
+      const P = await DB.get('fotos', f.vinculadaA);
+      if (!P || P.excluido) continue;
+      const n = (await membrosDe(P)).length + 1;
+      const esc = await modal('Foto de uma irregularidade com ' + n + ' fotos', h('p', { style: { marginTop: 0 } }, 'Esta foto faz parte de “' + (P.descricao || 'sem descrição') + '”. O que mover?'),
+        [{ txt: 'Cancelar', valor: null }, { txt: 'Só esta foto', valor: 'uma' }, { txt: 'A irregularidade inteira', cls: 'pri', valor: 'todas' }]);
+      if (!esc) return false;
+      if (esc === 'todas') { ids.splice(ids.indexOf(id), 1, P.id); }
+      else { await separarFoto(id, 'irr'); if (!String(f.descricao || '').trim()) await atualizarCampos('fotos', id, (o) => { o.descricao = P.descricao || ''; }); }
+    }
+    const plano = await planoMover([...new Set(ids)]);
+    if (!plano) return false;
+    if (plano.bloqueios.length) {
+      await modal('Não é possível mover', h('div', {}, plano.bloqueios.map((t) => h('p', {}, t))));
+      return false;
+    }
+    const rOrig = await DB.get('registros', plano.regId) || {};
+    const regs = (await DB.all('registros')).filter((r) => !r.excluido && r.id !== plano.regId)
+      .sort((a, b) => String(a.apelido || '').localeCompare(String(b.apelido || ''), 'pt-BR'));
+    if (!regs.length) { toast('Não há outra obra cadastrada.', true); return false; }
+    const vOrig = plano.visOrigem.size === 1 ? await DB.get('visitas', [...plano.visOrigem][0]) : null;
+    const esc = { r: null, v: null, vDe: null, carimbo: true };
+    const obras = seletorObras(regs, (r) => { esc.r = r; pintarVisitas(); });
+    const busca = obras.busca, boxObras = obras.lista;
+    const boxVis = h('div', { class: 'mv-vis' });
+    async function pintarVisitas() {
+      if (!esc.r) { rc(boxVis); return; }
+      const vs = (await visitasDe(esc.r.id)).filter((v) => !v.excluido).sort((a, b) => String(b.data || '').localeCompare(String(a.data || '')) || (b.numero || 0) - (a.numero || 0));
+      if (esc.vDe !== esc.r.id) { esc.vDe = esc.r.id; esc.v = (vOrig && vs.find((v) => v.data === vOrig.data)) || 'nova'; } // (só ao trocar de obra)
+      const op = (val, txt, sub) => h('button', { type: 'button', class: 'mv-op' + (esc.v === val ? ' on' : ''), 'data-visita': val === 'nova' ? 'nova' : val.id, onclick: () => { esc.v = val; pintarVisitas(); } }, h('i'), h('span', {}, h('b', {}, txt), sub ? h('small', {}, sub) : null));
+      rc(boxVis, h('div', { class: 'sub', style: { margin: '12px 0 6px' } }, 'Em qual visita de ' + (esc.r.apelido || 'obra') + '?'),
+        op('nova', 'Criar uma visita nova' + (vOrig ? ' em ' + X.dataBR(vOrig.data) : ''), vOrig ? 'com a data e o horário da visita de origem' : null),
+        vs.slice(0, 12).map((v) => op(v, 'Visita nº ' + v.numero + ' · ' + X.dataBR(v.data), (v.status === 'concluida' ? 'concluída' : 'em andamento') + (vOrig && v.data === vOrig.data ? ' · mesma data' : ''))));
+    }
+    const nCar = plano.carimbadas.length;
+    const chk = h('input', { type: 'checkbox', checked: 'checked', 'data-mover': 'carimbo', onchange: (e) => { esc.carimbo = e.target.checked; } });
+    const nT = plano.lista.length;
+    const corpo = h('div', { class: 'mv' },
+      h('p', { style: { marginTop: 0 } }, plural(nT, 'foto sai', 'fotos saem') + ' de ', h('b', {}, rOrig.apelido || 'esta obra'), '.' + (plano.extras ? ' (' + plural(plano.extras, 'foto vai junto', 'fotos vão junto') + ': fotos juntadas, verificações ou projeto das irregularidades.)' : '')),
+      busca, boxObras, boxVis,
+      nCar ? h('label', { class: 'mv-carimbo' }, chk, h('span', {}, h('b', {}, 'Trocar o nome da obra no carimbo'), h('small', {}, plural(nCar, 'foto tem', 'fotos têm') + ' o nome “' + (rOrig.apelido || '') + '” escrito na imagem. A data, a hora e as coordenadas não mudam.'))) : null,
+      plano.rascunhos.length ? h('div', { class: 'dica' }, 'As fotos saem de ' + plural(plano.rascunhos.length, 'rascunho', 'rascunhos') + ' de notificação desta obra.') : null);
+    const ok = await modal('↪ Mover para outra obra', corpo, [
+      { txt: 'Cancelar', valor: false },
+      { txt: 'Mover', cls: 'pri', valor: true, antes: () => { if (!esc.r) { toast('Escolha a obra certa.', true); return false; } } }]);
+    if (!ok) return false;
+    return executarMover(plano, esc.r, esc.v, vOrig, esc.carimbo && nCar > 0, rOrig);
+  }
+
+  async function executarMover(plano, rDest, vEsc, vOrig, trocarCarimbo, rOrig, opts) {
+    opts = opts || {};
+    let vDest = vEsc;
+    const temVisita = plano.lista.some((f) => f.visitaId);
+    if (vEsc === 'nova' && temVisita) {
+      const vs = await visitasDe(rDest.id);
+      const pessoas = await pessoasMap();
+      vDest = { id: DB.uuid(), registroId: rDest.id, tipo: rDest.tipo,
+        numero: Math.max(0, ...vs.map((x) => +x.numero || 0)) + 1,
+        data: (vOrig && vOrig.data) || X.hojeISO(), hora_inicio: (vOrig && vOrig.hora_inicio) || '', hora_fim: (vOrig && vOrig.hora_fim) || '',
+        status: vOrig && vOrig.status === 'andamento' ? 'andamento' : 'concluida',
+        fiscais: snapshotAssinantes(rDest.fiscais && rDest.fiscais.length ? rDest.fiscais : fiscaisPadrao(rDest.tipo), pessoas, true),
+        equipe: '', acompanhantes: '', objetivo: 'Acompanhamento e fiscalização da execução da obra.', clima: (vOrig && vOrig.clima) || '', trabalhadores: null,
+        servicos: '', avanco_exec: null, avanco_prev: null, observacoes: '', lat: vOrig ? vOrig.lat : null, lng: vOrig ? vOrig.lng : null };
+      await DB.salvar('visitas', vDest, email());
+    }
+    const vId = vDest && vDest !== 'nova' ? vDest.id : null;
+    for (const f of plano.lista) {
+      await atualizarCampos('fotos', f.id, (o) => {
+        o.registroId = rDest.id; o.tipo = rDest.tipo;
+        if (o.visitaId) o.visitaId = vId;
+        if ((o.verificacoes || []).length) o.verificacoes = o.verificacoes.map((vf) => (vf.visitaId ? Object.assign({}, vf, { visitaId: vId }) : vf));
+      });
+    }
+    for (const n of plano.rascunhos) {
+      await atualizarCampos('notificacoes', n.id, (o) => { o.fotos = (o.fotos || []).filter((s) => !(plano.mover.has(s.fotoId) || plano.mover.has(s.irrId) || plano.mover.has(s.grupoDe))); });
+    }
+    // Drive: muda de pasta na próxima sincronização (a de carimbo trocado é reenviada já na pasta certa)
+    const noDrive = plano.lista.filter((f) => f.driveId).map((f) => f.id);
+    if (noDrive.length) { const l = (await DB.kvGet('moverNoDrive', [])) || []; await DB.kvSet('moverNoDrive', [...new Set(l.concat(noDrive))]); }
+    const nT = plano.lista.length, ondeV = vId ? ' (visita nº ' + vDest.numero + ')' : '';
+    if (!opts.visita) await registrarAtividade(plano.regId, 'edicao', plural(nT, 'foto movida', 'fotos movidas') + ' para ' + (rDest.apelido || 'outra obra'), 'Registrada(s) na obra errada' + (vOrig ? ', na visita nº ' + vOrig.numero : '') + '.').catch(() => {});
+    if (!opts.visita) await registrarAtividade(rDest.id, 'edicao', plural(nT, 'foto veio', 'fotos vieram') + ' de ' + (rOrig.apelido || 'outra obra') + ondeV, 'Tinha(m) sido registrada(s) na obra errada.').catch(() => {});
+    let res = null;
+    if (trocarCarimbo) {
+      const pend = (await DB.kvGet('recarimbosPendentes', {})) || {};
+      for (const f of plano.carimbadas) {
+        const de = f.carimboNome != null ? f.carimboNome : (rOrig.apelido || '');
+        if (!de || de === rDest.apelido || !rDest.apelido) continue; // sem nome no carimbo (obra sem apelido): não há o que trocar
+        pend[f.id] = rDest.apelido;
+      }
+      await DB.kvSet('recarimbosPendentes', pend);
+      res = await recarimbarPendentes(true);
+    }
+    toast((opts.visita ? opts.visita : plural(nT, 'foto movida', 'fotos movidas') + ' para ' + (rDest.apelido || 'a outra obra') + ondeV) +
+      (res && res.faltam ? ' · o carimbo de ' + plural(res.faltam, 'foto', 'fotos') + ' será trocado quando houver internet' : '') +
+      (res && res.naoAchou ? ' · em ' + plural(res.naoAchou, 'foto', 'fotos') + ' o nome não foi encontrado no carimbo' : ''));
+    return { rDest, vDest: vId ? vDest : null };
+  }
+
+  /* 3.19.12: mover a VISITA inteira para outra obra: dados (data, horário, fiscais, observações, clima, serviços,
+     avanço…), fotos e irregularidades. Entra como a próxima visita da obra certa, ou junta com a visita do mesmo dia. */
+  async function dialogoMoverVisita(v) {
+    v = await DB.get('visitas', v.id);
+    if (!v || v.excluido) return false;
+    const rOrig = (await DB.get('registros', v.registroId)) || {};
+    const fotos = (await DB.byIndex('fotos', 'visitaId', v.id)).filter((f) => !f.excluido);
+    const ids = new Set(fotos.map((f) => f.id));
+    // conferências de pendências da obra antiga feitas nesta visita: são desfeitas (as fotos delas ficam como fotos comuns)
+    const pend = (await fotosDaObra(v.registroId)).filter((f) => f.irregular && !ids.has(f.id) && (f.verificacoes || []).some((vf) => vf.visitaId === v.id));
+    const fotosConf = new Set();
+    for (const P of pend) for (const vf of P.verificacoes) if (vf.visitaId === v.id) for (const id of fotosDaVerif(vf)) if (ids.has(id)) fotosConf.add(id);
+    const plano = await planoMover(fotos.filter((f) => !fotosConf.has(f.id)).map((f) => f.id));
+    if (plano && plano.bloqueios.length) { await modal('Não é possível mover a visita', h('div', {}, plano.bloqueios.map((t) => h('p', {}, t)))); return false; }
+    const regs = (await DB.all('registros')).filter((r) => !r.excluido && r.id !== v.registroId).sort((a, b) => String(a.apelido || '').localeCompare(String(b.apelido || ''), 'pt-BR'));
+    if (!regs.length) { toast('Não há outra obra cadastrada.', true); return false; }
+    const esc = { r: null, modo: 'nova', vDe: null, carimbo: true };
+    const boxDest = h('div', { class: 'mv-vis' });
+    let numNovo = 1;
+    const obras = seletorObras(regs, (r) => { esc.r = r; pintarDest(); });
+    async function pintarDest() {
+      if (!esc.r) { rc(boxDest); return; }
+      const vs = (await visitasDe(esc.r.id)).filter((x) => !x.excluido);
+      numNovo = Math.max(0, ...vs.map((x) => +x.numero || 0)) + 1;
+      const mesmoDia = vs.filter((x) => x.data === v.data).sort((a, b) => (a.numero || 0) - (b.numero || 0));
+      if (esc.vDe !== esc.r.id) { esc.vDe = esc.r.id; esc.modo = mesmoDia.length ? mesmoDia[0] : 'nova'; }
+      const op = (val, txt, sub) => h('button', { type: 'button', class: 'mv-op' + (esc.modo === val ? ' on' : ''), 'data-destino': val === 'nova' ? 'nova' : val.id, onclick: () => { esc.modo = val; pintarDest(); } }, h('i'), h('span', {}, h('b', {}, txt), sub ? h('small', {}, sub) : null));
+      rc(boxDest, h('div', { class: 'sub', style: { margin: '12px 0 6px' } }, 'Como ela fica em ' + (esc.r.apelido || 'obra') + '?'),
+        op('nova', 'Visita nº ' + numNovo + ' (nova)', 'com todos os dados e fotos desta visita'),
+        mesmoDia.map((x) => op(x, 'Juntar com a visita nº ' + x.numero + ' de ' + X.dataBR(x.data), 'mesmo dia · as fotos e os textos das duas ficam numa visita só')));
+    }
+    const nCar = plano ? plano.carimbadas.length : 0;
+    const chk = h('input', { type: 'checkbox', checked: 'checked', 'data-mover': 'carimbo', onchange: (e) => { esc.carimbo = e.target.checked; } });
+    const nIrr = fotos.filter((f) => f.irregular).length;
+    const corpo = h('div', { class: 'mv' },
+      h('p', { style: { marginTop: 0 } }, 'A visita nº ' + v.numero + ' de ' + X.dataBR(v.data) + ' (' + plural(fotos.length, 'foto', 'fotos') + (nIrr ? ', ' + plural(nIrr, 'irregularidade', 'irregularidades') : '') + ') sai de ', h('b', {}, rOrig.apelido || 'esta obra'),
+        ' com tudo: data, horário, fiscais, observações, condições do canteiro, serviços e avanço.'),
+      obras.busca, obras.lista, boxDest,
+      nCar ? h('label', { class: 'mv-carimbo' }, chk, h('span', {}, h('b', {}, 'Trocar o nome da obra no carimbo'), h('small', {}, plural(nCar, 'foto tem', 'fotos têm') + ' o nome “' + (rOrig.apelido || '') + '” escrito na imagem. A data, a hora e as coordenadas não mudam.'))) : null,
+      pend.length ? h('div', { class: 'aviso', style: { marginTop: '10px' } }, '📋 Nesta visita foram conferidas ' + plural(pend.length, 'pendência', 'pendências') + ' de ' + (rOrig.apelido || 'esta obra') + '. Essas conferências são desfeitas (as pendências voltam a ficar “a conferir”)' + (fotosConf.size ? '; as fotos delas vão junto, como fotos comuns.' : '.')) : null,
+      plano && plano.rascunhos.length ? h('div', { class: 'dica' }, 'As fotos saem de ' + plural(plano.rascunhos.length, 'rascunho', 'rascunhos') + ' de notificação de ' + (rOrig.apelido || 'esta obra') + '.') : null);
+    const ok = await modal('↪ Mover a visita para outra obra', corpo, [
+      { txt: 'Cancelar', valor: false },
+      { txt: 'Mover a visita', cls: 'pri', valor: true, antes: () => { if (!esc.r) { toast('Escolha a obra certa.', true); return false; } } }]);
+    if (!ok) return false;
+    const rDest = esc.r, juntarCom = esc.modo !== 'nova' ? esc.modo : null;
+    // 1) desfaz as conferências das pendências da obra antiga
+    for (const P of pend) await atualizarCampos('fotos', P.id, (o) => { o.verificacoes = (o.verificacoes || []).filter((vf) => vf.visitaId !== v.id); recalcularSituacao(o); });
+    for (const id of fotosConf) await atualizarCampos('fotos', id, (o) => { delete o.verificacaoDe; delete o.descAuto; });
+    // 2) a visita muda de obra (próximo número de lá)
+    const numAntigo = v.numero;
+    await atualizarCampos('visitas', v.id, (o) => { o.registroId = rDest.id; o.tipo = rDest.tipo; o.numero = numNovo; });
+    // 3) as fotos (com as irregularidades inteiras) e o carimbo
+    const plano2 = fotos.length ? await planoMover(fotos.map((f) => f.id)) : null;
+    if (plano2 && plano2.bloqueios.length) { await modal('Atenção', h('div', {}, plano2.bloqueios.map((t) => h('p', {}, t)), h('p', {}, 'A visita mudou de obra, mas essas fotos ficaram. Resolva e mova-as pela seleção de fotos.'))); }
+    const vMovida = await DB.get('visitas', v.id);
+    const txtFim = 'Visita movida para ' + (rDest.apelido || 'a outra obra') + (juntarCom ? ' e juntada à visita nº ' + juntarCom.numero : ' (visita nº ' + numNovo + ')');
+    if (plano2 && !plano2.bloqueios.length && plano2.lista.length) await executarMover(plano2, rDest, vMovida, v, esc.carimbo && plano2.carimbadas.length > 0, rOrig, { visita: txtFim });
+    else toast(txtFim);
+    await registrarAtividade(rOrig.id, 'edicao', 'Visita nº ' + numAntigo + ' de ' + X.dataBR(v.data) + ' movida para ' + (rDest.apelido || 'outra obra'), 'Registrada na obra errada · ' + plural(fotos.length, 'foto', 'fotos') + '.').catch(() => {});
+    await registrarAtividade(rDest.id, 'edicao', 'Visita nº ' + numNovo + ' de ' + X.dataBR(v.data) + ' veio de ' + (rOrig.apelido || 'outra obra') + ' (lá era a nº ' + numAntigo + ')', 'Tinha sido registrada na obra errada · ' + plural(fotos.length, 'foto', 'fotos') + '.', { visitaId: v.id }).catch(() => {});
+    // 4) juntar com a visita do mesmo dia (mesma regra de "Juntar as duas visitas")
+    if (juntarCom) { await juntarVisitas(await DB.get('visitas', juntarCom.id), await DB.get('visitas', v.id)); return { visitaId: juntarCom.id }; }
+    return { visitaId: v.id };
+  }
+
+  /* Troca o nome no carimbo das fotos da fila (as que estão no aparelho ou podem ser baixadas agora).
+     Fica numa fila no aparelho: sem internet, a foto que não está aqui é trocada depois. */
+  let recarimbando = null;
+  async function recarimbarPendentes(comJanela) {
+    if (recarimbando) { await recarimbando.catch(() => {}); }
+    recarimbando = (async () => {
+      const pend = (await DB.kvGet('recarimbosPendentes', {})) || {};
+      const ids = Object.keys(pend);
+      const res = { feitas: 0, naoAchou: 0, faltam: 0 };
+      if (!ids.length) return res;
+      const jp = comJanela ? janelaProgresso('Trocando o nome da obra no carimbo…', 'Mover para outra obra') : null;
+      try {
+        for (let i = 0; i < ids.length; i++) {
+          const id = ids[i];
+          if (jp) { jp.set('Trocando o nome da obra no carimbo (' + (i + 1) + ' de ' + ids.length + ')…', i / ids.length); await pausaTela(); }
+          const f = await DB.get('fotos', id);
+          if (!f || f.excluido) { delete pend[id]; continue; }
+          let blob = await DB.blobGet(id);
+          if (!blob && f.driveId && Sync.habilitado() && navigator.onLine) { try { blob = await Sync.baixarFoto(f); } catch (e) { blob = null; } }
+          if (!blob) { res.faltam++; continue; }
+          let r = null;
+          try { r = await Foto.trocarNomeCarimbo(blob, pend[id]); } catch (e) { console.warn('recarimbo', e); res.faltam++; continue; }
+          if (!r) { res.naoAchou++; delete pend[id]; continue; }
+          await DB.blobSet(id, r.blob);
+          const f2 = (await DB.get('fotos', id)) || f; // (pode ter acabado de subir ao Drive)
+          if (f2.driveId) { const m = (await DB.kvGet('substituirFotos', {})) || {}; if (!m[id]) m[id] = f2.driveId; await DB.kvSet('substituirFotos', m); }
+          const para = pend[id];
+          await atualizarCampos('fotos', id, (o) => { o.miniatura = r.miniatura; o.carimboNome = para; o.imagemEm = new Date().toISOString(); });
+          if (cacheUrls.has(id)) { URL.revokeObjectURL(cacheUrls.get(id)); cacheUrls.delete(id); }
+          delete pend[id]; res.feitas++;
+          await DB.kvSet('recarimbosPendentes', pend);
+        }
+        await DB.kvSet('recarimbosPendentes', pend);
+      } finally { if (jp) jp.fechar(); }
+      return res;
+    })();
+    try { return await recarimbando; } finally { recarimbando = null; }
+  }
+  App.recarimbarPendentes = () => recarimbarPendentes(false).catch((e) => console.warn('recarimbo', e));
+  App.esquecerImagem = (id) => { if (cacheUrls.has(id)) { URL.revokeObjectURL(cacheUrls.get(id)); cacheUrls.delete(id); } };
+
   async function dialogoSeparar(f) {
     const modo = await modal('✂️ Separar esta foto', h('div', {}, h('p', { style: { marginTop: 0 } }, 'A foto sai desta irregularidade. Ela vira:')),
       [{ txt: 'Cancelar', valor: null }, { txt: 'Foto comum da visita', valor: 'foto' }, { txt: 'Irregularidade separada', cls: 'pri', valor: 'irr' }]);
@@ -7973,7 +8311,7 @@
         h('div', { class: 'sub' }, u ? u.email : ''),
         h('div', { class: 'sub' }, 'Última sincronização: ' + (ult ? dataHoraBR(ult) : 'nunca')),
         Sync.versaoServidor && Sync.versaoServidor < 11 && medPend ? h('div', { class: 'aviso', style: { marginTop: '8px' } }, '⚠️ ' + medPend + ' medição(ões) aguardando: o servidor (Code.gs) precisa ser atualizado para a versão 3.11 para as medições irem para a equipe. Até lá, elas ficam guardadas neste aparelho.') : null,
-        Sync.versaoServidor && Sync.versaoServidor >= 5 && Sync.versaoServidor < 18 && perfil() === 'admin' ? h('div', { class: 'aviso', style: { marginTop: '8px' } }, 'ℹ️ Há uma versão nova do servidor (Code.gs versão 18: excluir usuários desativados' + (Sync.versaoServidor < 17 ? ', arquivos nos comentários e nas notificações e correções no envio das fotos ao Drive' : '') + '). Atualize no Apps Script quando puder.') : null,
+        Sync.versaoServidor && Sync.versaoServidor >= 5 && Sync.versaoServidor < 19 && perfil() === 'admin' ? h('div', { class: 'aviso', style: { marginTop: '8px' } }, 'ℹ️ Há uma versão nova do servidor (Code.gs versão 19: trocar no Drive a foto movida para outra obra' + (Sync.versaoServidor < 18 ? ', excluir usuários desativados' : '') + (Sync.versaoServidor < 17 ? ', arquivos nos comentários e nas notificações e correções no envio das fotos ao Drive' : '') + '). Atualize no Apps Script quando puder.') : null,
         Sync.versaoServidor && Sync.versaoServidor < 5 ? h('div', { class: 'aviso', style: { marginTop: '8px' } }, '⚠️ O servidor (Code.gs) está numa versão antiga, sujeita a perda de sincronismo. O administrador deve colar o Code.gs novo no Apps Script e publicar como nova versão (Guia de publicação, Parte G).') : null,
         Sync.estado === 'erro' ? h('div', { class: 'aviso', style: { marginTop: '8px' } }, Sync.erro) : null,
         Sync.estado === 'sem_acesso' ? h('div', { class: 'aviso', style: { marginTop: '8px' } }, 'Seu e-mail não está autorizado. Peça ao administrador para incluí-lo.') : null,
@@ -8283,7 +8621,7 @@
     // a partir de "Aparência e câmera", cada seção vira uma lista suspensa (fechada; lembra as abertas)
     const iniSecoes = cards.findIndex((c) => c.querySelector && (c.querySelector(':scope > h2') || {}).textContent === 'Aparência e câmera');
     if (iniSecoes >= 0) for (let i = iniSecoes; i < cards.length; i++) cards[i] = secaoRecolhivel(cards[i]);
-    cards.push(h('p', { class: 'dica', style: { textAlign: 'center' } }, 'Fiscalização de Obras · v3.19.11 · dados salvos no aparelho' + (Sync.habilitado() ? ' e no Google Drive do administrador' : '') + ' · ', h('a', { href: 'privacidade.html' }, 'Política de privacidade')));
+    cards.push(h('p', { class: 'dica', style: { textAlign: 'center' } }, 'Fiscalização de Obras · v3.19.13 · dados salvos no aparelho' + (Sync.habilitado() ? ' e no Google Drive do administrador' : '') + ' · ', h('a', { href: 'privacidade.html' }, 'Política de privacidade')));
     rcT(tk, ...cards);
   }
 
@@ -8542,7 +8880,7 @@
   /* ================================================================== */
   /* 3.18.6: com internet fraca o navegador pode juntar arquivos de duas versões do app (um novo, outro guardado).
      Se isso acontecer, pede a versão nova inteira ao service worker e recarrega (uma vez por sessão). */
-  const VERSAO_APP = '3.19.11';
+  const VERSAO_APP = '3.19.13';
   function conferirVersaoArquivos() {
     const vj = self.VERSOES_JS || {};
     const dif = ['db', 'sync', 'docgen'].filter((k) => vj[k] !== VERSAO_APP);
